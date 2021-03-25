@@ -55,6 +55,7 @@
 #include "llvm/ADT/StringExtras.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/Triple.h"
+#include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Argument.h"
 #include "llvm/IR/Attributes.h"
@@ -90,7 +91,9 @@
 #include "llvm/Support/VirtualFileSystem.h"
 #include "llvm/Transforms/Instrumentation.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
+#include "llvm/Transforms/Utils/Cloning.h"
 #include "llvm/Transforms/Utils/Local.h"
+#include "llvm/Transforms/Utils/ValueMapper.h"
 #include <algorithm>
 #include <cassert>
 #include <cstddef>
@@ -108,6 +111,34 @@ using namespace llvm;
 // architectures with multiple VMAs. Instead of using a constant integer
 // the runtime will set the external mask based on the VMA range.
 static const char *const kDFSanExternShadowPtrMask = "__dfsan_shadow_ptr_mask";
+
+// The -dfsan-kernel flag assumes that the pass is run on the kernel. In
+// particular, it (1) requires callbacks to be enabled, (2) offloads shadow
+// memory accesses to the runtime library, (3) avoids creating new basic blocks
+// (to avoid the added complexity), and (4) conservatively washes taint on the
+// output of inline asm. Note that unlike DFSan, KDFSAN's memtransfer callback
+// handles the shadow memory memtransfer.
+static cl::opt<bool> ClEnableKdfsan(
+    "dfsan-kernel",
+    cl::desc("Enable KernelDataFlowSanitizer instrumentation"), cl::Hidden,
+    cl::init(false));
+
+// The -dfsan-keep-uninst-defs, probes KDFSAN to keep both instrumented and
+// uninstrumented version of a function, such that we don't have undefined
+// symbols from assembly files
+static cl::opt<bool> ClKeepUninstDefs(
+    "dfsan-keep-uninst-defs",
+    cl::desc("Keep a copy of the uninstrumented function definitions."),
+    cl::Hidden, cl::init(false));
+
+
+// The -dfsan-task-centric-local-storage, probes KDFSAN to use a per-task
+// shadow structure for arguments and return. Structure must be supplied by
+// the kernel runtime.
+static cl::opt<bool> ClTaskCentricLocalStorage(
+    "dfsan-task-centric-local-storage",
+    cl::desc("Keep a copy of the uninstrumented function definitions."),
+    cl::Hidden, cl::init(false));
 
 // The -dfsan-preserve-alignment flag controls whether this pass assumes that
 // alignment requirements provided by the input IR are correct.  For example,
@@ -167,14 +198,48 @@ static cl::opt<bool> ClDebugNonzeroLabels(
 //
 // If this flag is set to true, the user must provide definitions for the
 // following callback functions:
-//   void __dfsan_load_callback(dfsan_label Label);
-//   void __dfsan_store_callback(dfsan_label Label);
-//   void __dfsan_mem_transfer_callback(dfsan_label *Start, size_t Len);
-//   void __dfsan_cmp_callback(dfsan_label CombinedLabel);
-static cl::opt<bool> ClEventCallbacks(
-    "dfsan-event-callbacks",
-    cl::desc("Insert calls to __dfsan_*_callback functions on data events."),
+//   void __dfsan_store_callback(u64 data, void *addr, uptr size,
+//       dfsan_label data_label, dfsan_label ptr_label);
+static cl::opt<bool> ClStoreEventCallbacks(
+    "dfsan-event-callbacks-store",
+    cl::desc("Insert calls to __dfsan_store_callback functions on data events."),
     cl::Hidden, cl::init(false));
+
+//   dfsan_label __dfsan_load_callback(void *addr, uptr size,
+//       dfsan_label data_label, dfsan_label ptr_label);
+static cl::opt<bool> ClLoadEventCallbacks(
+    "dfsan-event-callbacks-load",
+    cl::desc("Insert calls to __dfsan_load_callback functions on data events."),
+    cl::Hidden, cl::init(false));
+
+//   void __dfsan_mem_transfer_callback(void *dest, const void *src, uptr size,
+//       dfsan_label dest_label, dfsan_label src_label, dfsan_label size_label);
+static cl::opt<bool> ClMemTransferEventCallbacks(
+    "dfsan-event-callbacks-mem-transfer",
+    cl::desc("Insert calls to __dfsan_mem_transfer_callback functions on data events."),
+    cl::Hidden, cl::init(false));
+
+//   void __dfsan_cmp_callback(dfsan_label combined_label);
+static cl::opt<bool> ClCmpEventCallbacks(
+    "dfsan-event-callbacks-cmp",
+    cl::desc("Insert calls to __dfsan_cmp_callback functions on data events."),
+    cl::Hidden, cl::init(false));
+
+// Experimental feature that inserts callbacks for conditionals, including:
+// conditional branch, switch, select.
+// This must be true for dfsan_set_conditional_callback() to have effect.
+static cl::opt<bool> ClConditionalCallbacks(
+    "dfsan-conditional-callbacks",
+    cl::desc("Insert calls to callback functions on conditionals."), cl::Hidden,
+    cl::init(false));
+
+// If this flag is true, clear taint for any function's arguments, return
+// values, and memory accesses. Also, do not emit callbacks in the functions.
+// This is useful for avoiding taint explosion.
+static cl::opt<bool> ClClearTaint(
+    "dfsan-clear-taint",
+    cl::desc("Clear taint of function arguments, return value, and memory "
+    "accesses; and do not emit callbacks."), cl::Hidden, cl::init(false));
 
 static StringRef GetGlobalTypeString(const GlobalValue &G) {
   // Types of GlobalVariables are always pointer types.
@@ -356,9 +421,14 @@ class DataFlowSanitizer : public ModulePass {
   FunctionType *DFSanUnimplementedFnTy;
   FunctionType *DFSanSetLabelFnTy;
   FunctionType *DFSanNonzeroLabelFnTy;
+  FunctionType *DFSanReadLabelFnTy;
   FunctionType *DFSanVarargWrapperFnTy;
-  FunctionType *DFSanLoadStoreCmpCallbackFnTy;
+  FunctionType *DFSanConditionalCallbackFnTy;
+  FunctionType *DFSanLoadCallbackFnTy;
+  FunctionType *DFSanStoreCallbackFnTy;
   FunctionType *DFSanMemTransferCallbackFnTy;
+  FunctionType *DFSanCmpCallbackFnTy;
+  FunctionType *DFSanAndCallbackFnTy;
   FunctionCallee DFSanUnionFn;
   FunctionCallee DFSanCheckedUnionFn;
   FunctionCallee DFSanUnionLoadFn;
@@ -366,11 +436,22 @@ class DataFlowSanitizer : public ModulePass {
   FunctionCallee DFSanSetLabelFn;
   FunctionCallee DFSanNonzeroLabelFn;
   FunctionCallee DFSanVarargWrapperFn;
+  FunctionCallee DFSanReadLabelFn;
   FunctionCallee DFSanLoadCallbackFn;
   FunctionCallee DFSanStoreCallbackFn;
   FunctionCallee DFSanMemTransferCallbackFn;
+  FunctionCallee DFSanConditionalCallbackFn;
+  FunctionCallee DFSanForwardEdgeCallbackFn;
+  FunctionCallee DFSanBackEdgeCallbackFn;
   FunctionCallee DFSanCmpCallbackFn;
+  FunctionCallee DFSanAndCallbackFn;
   MDNode *ColdCallWeights;
+
+  /// KDFSAN callback and shadow struct type for arg/ret shadow.
+  StructType *DFSanContextStateTy;
+  FunctionCallee DFSanGetContextStateFn;
+
+
   DFSanABIList ABIList;
   DenseMap<Value *, Function *> UnwrappedFnMap;
   AttrBuilder ReadOnlyNoneAttrs;
@@ -411,6 +492,7 @@ struct DFSanFunction {
   bool IsNativeABI;
   Value *ArgTLSPtr = nullptr;
   Value *RetvalTLSPtr = nullptr;
+  Value *DFSanTLSContext = nullptr;
   AllocaInst *LabelReturnAlloca = nullptr;
   DenseMap<Value *, Value *> ValShadowMap;
   DenseMap<AllocaInst *, AllocaInst *> AllocaShadowMap;
@@ -418,6 +500,8 @@ struct DFSanFunction {
   DenseSet<Instruction *> SkipInsts;
   std::vector<Value *> NonZeroChecks;
   bool AvoidNewBlocks;
+  Instruction *FnPrologueEnd = nullptr;
+  bool ClearTaint;
 
   struct CachedCombinedShadow {
     BasicBlock *Block;
@@ -428,11 +512,12 @@ struct DFSanFunction {
   DenseMap<Value *, std::set<Value *>> ShadowElements;
 
   DFSanFunction(DataFlowSanitizer &DFS, Function *F, bool IsNativeABI)
-      : DFS(DFS), F(F), IA(DFS.getInstrumentedABI()), IsNativeABI(IsNativeABI) {
+      : DFS(DFS), F(F), IA(DFS.getInstrumentedABI()), IsNativeABI(IsNativeABI), DFSanTLSContext(nullptr) {
     DT.recalculate(*F);
     // FIXME: Need to track down the register allocator issue which causes poor
     // performance in pathological cases with large numbers of basic blocks.
-    AvoidNewBlocks = F->size() > 1000;
+    AvoidNewBlocks = (F->size() > 1000) || ClEnableKdfsan;
+    ClearTaint = !F->hasFnAttribute(Attribute::SanitizeDataFlow) || ClClearTaint;
   }
 
   Value *getArgTLSPtr();
@@ -446,13 +531,19 @@ struct DFSanFunction {
                     Instruction *Pos);
   void storeShadow(Value *Addr, uint64_t Size, Align Alignment, Value *Shadow,
                    Instruction *Pos);
+  // If ClConditionalCallbacks is enabled, insert a callback after a given
+  // branch instruction using the given conditional expression.
+  void addConditionalCallbacksIfEnabled(Instruction &I, Value *Condition);
+  enum class Edge { Forward, Backward };
+  void addEdgeCallback(Instruction &I, Value *Condition, Edge edgeKind);
 };
 
 class DFSanVisitor : public InstVisitor<DFSanVisitor> {
 public:
   DFSanFunction &DFSF;
+  PostDominatorTree PDT;
 
-  DFSanVisitor(DFSanFunction &DFSF) : DFSF(DFSF) {}
+  DFSanVisitor(DFSanFunction &DFSF) : DFSF(DFSF), PDT(*DFSF.F) {}
 
   const DataLayout &getDataLayout() const {
     return DFSF.F->getParent()->getDataLayout();
@@ -481,9 +572,12 @@ public:
   void visitSelectInst(SelectInst &I);
   void visitMemSetInst(MemSetInst &I);
   void visitMemTransferInst(MemTransferInst &I);
+  void visitBranchInst(BranchInst &BR);
+  void visitSwitchInst(SwitchInst &SW);
 };
 
 } // end anonymous namespace
+
 
 char DataFlowSanitizer::ID;
 
@@ -565,6 +659,33 @@ TransformedFunction DataFlowSanitizer::getCustomFunctionType(FunctionType *T) {
       ArgumentIndexMapping);
 }
 
+void DFSanFunction::addConditionalCallbacksIfEnabled(Instruction &I,
+                                                     Value *Condition) {
+  if (!ClConditionalCallbacks || ClearTaint) {
+    return;
+  }
+  IRBuilder<> IRB(&I);
+  Value *CondShadow = getShadow(Condition);
+  IRB.CreateCall(DFS.DFSanConditionalCallbackFn, {CondShadow});
+}
+
+void DFSanFunction::addEdgeCallback(Instruction &I, Value *Condition,
+                                    Edge edgeKind) {
+  if (!ClConditionalCallbacks || ClearTaint) {
+    return;
+  }
+  IRBuilder<> IRB(&I);
+  Value *CondShadow = getShadow(Condition);
+  switch (edgeKind) {
+  case Edge::Forward:
+    IRB.CreateCall(DFS.DFSanForwardEdgeCallbackFn, {CondShadow});
+    break;
+  case Edge::Backward:
+    IRB.CreateCall(DFS.DFSanBackEdgeCallbackFn, {CondShadow});
+    break;
+  }
+}
+
 bool DataFlowSanitizer::doInitialization(Module &M) {
   Triple TargetTriple(M.getTargetTriple());
   bool IsX86_64 = TargetTriple.getArch() == Triple::x86_64;
@@ -581,7 +702,10 @@ bool DataFlowSanitizer::doInitialization(Module &M) {
   IntptrTy = DL.getIntPtrType(*Ctx);
   ZeroShadow = ConstantInt::getSigned(ShadowTy, 0);
   ShadowPtrMul = ConstantInt::getSigned(IntptrTy, ShadowWidthBytes);
-  if (IsX86_64)
+
+  if (ClEnableKdfsan)
+    ShadowPtrMask = nullptr;
+  else if (IsX86_64)
     ShadowPtrMask = ConstantInt::getSigned(IntptrTy, ~0x700000000000LL);
   else if (IsMIPS64)
     ShadowPtrMask = ConstantInt::getSigned(IntptrTy, ~0xF000000000LL);
@@ -606,12 +730,31 @@ bool DataFlowSanitizer::doInitialization(Module &M) {
       Type::getVoidTy(*Ctx), None, /*isVarArg=*/false);
   DFSanVarargWrapperFnTy = FunctionType::get(
       Type::getVoidTy(*Ctx), Type::getInt8PtrTy(*Ctx), /*isVarArg=*/false);
-  DFSanLoadStoreCmpCallbackFnTy =
+  Type *DFSanReadLabelArgs[2] = { Type::getInt8PtrTy(*Ctx), IntptrTy };
+  DFSanReadLabelFnTy =
+      FunctionType::get(ShadowTy, DFSanReadLabelArgs, /*isVarArg=*/ false);
+  Type *DFSanLoadCallbackArgs[4] =
+      { Type::getInt8PtrTy(*Ctx), IntptrTy, ShadowTy, ShadowTy };
+  DFSanLoadCallbackFnTy = FunctionType::get(ShadowTy,
+      DFSanLoadCallbackArgs, /*isVarArg=*/ false);
+  Type *DFSanStoreCallbackArgs[5] =
+      { Type::getInt64Ty(*Ctx), Type::getInt8PtrTy(*Ctx), IntptrTy, ShadowTy,
+        ShadowTy };
+  DFSanStoreCallbackFnTy = FunctionType::get(Type::getVoidTy(*Ctx),
+      DFSanStoreCallbackArgs, /*isVarArg=*/ false);
+  Type *DFSanMemTransferArgs[6] =
+      { Type::getInt8PtrTy(*Ctx), Type::getInt8PtrTy(*Ctx), IntptrTy, ShadowTy,
+        ShadowTy, ShadowTy };
+  DFSanMemTransferCallbackFnTy = FunctionType::get(Type::getVoidTy(*Ctx),
+      DFSanMemTransferArgs, /*isVarArg=*/false);
+  DFSanCmpCallbackFnTy =
       FunctionType::get(Type::getVoidTy(*Ctx), ShadowTy, /*isVarArg=*/false);
-  Type *DFSanMemTransferCallbackArgs[2] = {ShadowPtrTy, IntptrTy};
-  DFSanMemTransferCallbackFnTy =
-      FunctionType::get(Type::getVoidTy(*Ctx), DFSanMemTransferCallbackArgs,
+  DFSanConditionalCallbackFnTy =
+      FunctionType::get(Type::getVoidTy(*Ctx), ShadowTy,
                         /*isVarArg=*/false);
+  DFSanAndCallbackFnTy =
+      FunctionType::get(ShadowTy, { ShadowTy, ShadowTy }, /*isVarArg=*/false);
+
 
   if (GetArgTLSPtr) {
     Type *ArgTLSTy = ArrayType::get(ShadowTy, 64);
@@ -627,6 +770,21 @@ bool DataFlowSanitizer::doInitialization(Module &M) {
     GetRetvalTLS = ConstantExpr::getIntToPtr(
         ConstantInt::get(IntptrTy, uintptr_t(GetRetvalTLSPtr)),
         PointerType::getUnqual(GetRetvalTLSTy));
+  }
+
+  if (ClTaskCentricLocalStorage){
+      //  Get Shadow structure type for task tls.
+      //  We asume the kernel provide a shadow structure of the form
+      //  struct kdfsan_context_state {
+      //         dfsan_label __dfsan_retval_tls;
+      //         dfsan_label __dfsan_arg_tls[KDFSAN_PARAM_SIZE];
+      //  }
+      //  Must be both as parameter in current but also a per-cpu struct to use
+      //  in interrupt context.
+      DFSanContextStateTy = StructType::get(ShadowTy, /* return address  shadow*/
+                                           ArrayType::get(ShadowTy, 64) /* parameter shadow */);
+      RetvalTLS = nullptr;
+      ArgTLS = nullptr;
   }
 
   ColdCallWeights = MDBuilder(*Ctx).createBranchWeights(1, 1000);
@@ -793,18 +951,78 @@ void DataFlowSanitizer::initializeRuntimeFunctions(Module &M) {
       Mod->getOrInsertFunction("__dfsan_nonzero_label", DFSanNonzeroLabelFnTy);
   DFSanVarargWrapperFn = Mod->getOrInsertFunction("__dfsan_vararg_wrapper",
                                                   DFSanVarargWrapperFnTy);
+  {
+    AttributeList AL;
+    AL = AL.addAttribute(M.getContext(), AttributeList::FunctionIndex,
+                         Attribute::NoUnwind);
+    AL = AL.addAttribute(M.getContext(), AttributeList::FunctionIndex,
+                         Attribute::ReadOnly);
+    AL = AL.addAttribute(M.getContext(), AttributeList::ReturnIndex,
+                         Attribute::ZExt);
+    DFSanReadLabelFn =
+        Mod->getOrInsertFunction("__dfsan_read_label", DFSanReadLabelFnTy, AL);
+  }
 }
 
 // Initializes event callback functions and declare them in the module
 void DataFlowSanitizer::initializeCallbackFunctions(Module &M) {
   DFSanLoadCallbackFn = Mod->getOrInsertFunction("__dfsan_load_callback",
-                                                 DFSanLoadStoreCmpCallbackFnTy);
-  DFSanStoreCallbackFn = Mod->getOrInsertFunction(
-      "__dfsan_store_callback", DFSanLoadStoreCmpCallbackFnTy);
+      DFSanLoadCallbackFnTy);
+  if (Function *F = dyn_cast<Function>(DFSanLoadCallbackFn.getCallee())) {
+    F->addAttribute(AttributeList::ReturnIndex, Attribute::ZExt);
+    F->addParamAttr(2, Attribute::ZExt);
+    F->addParamAttr(3, Attribute::ZExt);
+  }
+
+  DFSanStoreCallbackFn = Mod->getOrInsertFunction("__dfsan_store_callback",
+      DFSanStoreCallbackFnTy);
+  if (Function *F = dyn_cast<Function>(DFSanStoreCallbackFn.getCallee())) {
+    F->addParamAttr(3, Attribute::ZExt);
+    F->addParamAttr(4, Attribute::ZExt);
+  }
+
   DFSanMemTransferCallbackFn = Mod->getOrInsertFunction(
       "__dfsan_mem_transfer_callback", DFSanMemTransferCallbackFnTy);
-  DFSanCmpCallbackFn = Mod->getOrInsertFunction("__dfsan_cmp_callback",
-                                                DFSanLoadStoreCmpCallbackFnTy);
+  if (Function *F = dyn_cast<Function>(DFSanMemTransferCallbackFn.getCallee())) {
+    F->addParamAttr(3, Attribute::ZExt);
+    F->addParamAttr(4, Attribute::ZExt);
+    F->addParamAttr(5, Attribute::ZExt);
+  }
+
+  DFSanCmpCallbackFn =
+      Mod->getOrInsertFunction("__dfsan_cmp_callback", DFSanCmpCallbackFnTy);
+  if (Function *F = dyn_cast<Function>(DFSanCmpCallbackFn.getCallee())) {
+    F->addParamAttr(0, Attribute::ZExt);
+  }
+
+  DFSanConditionalCallbackFn = Mod->getOrInsertFunction(
+      "__dfsan_conditional_callback", DFSanConditionalCallbackFnTy);
+  if (Function *F = dyn_cast<Function>(DFSanConditionalCallbackFn.getCallee())) {
+    F->addParamAttr(0, Attribute::ZExt);
+  }
+
+  DFSanForwardEdgeCallbackFn = Mod->getOrInsertFunction(
+      "__dfsan_conditional_fwd_callback", DFSanConditionalCallbackFnTy);
+  if (Function *F = dyn_cast<Function>(DFSanForwardEdgeCallbackFn.getCallee())) {
+    F->addParamAttr(0, Attribute::ZExt);
+  }
+
+  DFSanBackEdgeCallbackFn = Mod->getOrInsertFunction(
+      "__dfsan_conditional_bkwd_callback", DFSanConditionalCallbackFnTy);
+  if (Function *F = dyn_cast<Function>(DFSanBackEdgeCallbackFn.getCallee())) {
+    F->addParamAttr(0, Attribute::ZExt);
+  }
+
+  DFSanAndCallbackFn =
+      Mod->getOrInsertFunction("__dfsan_and_callback", DFSanAndCallbackFnTy);
+  if (Function *F = dyn_cast<Function>(DFSanAndCallbackFn.getCallee())) {
+    F->addAttribute(AttributeList::ReturnIndex, Attribute::ZExt);
+    F->addParamAttr(0, Attribute::ZExt);
+    F->addParamAttr(1, Attribute::ZExt);
+  }
+
+  if (ClTaskCentricLocalStorage)
+      DFSanGetContextStateFn = Mod->getOrInsertFunction("__dfsan_get_context_state", PointerType::get(DFSanContextStateTy, 0));
 }
 
 bool DataFlowSanitizer::runOnModule(Module &M) {
@@ -816,23 +1034,27 @@ bool DataFlowSanitizer::runOnModule(Module &M) {
 
   bool Changed = false;
 
-  if (!GetArgTLSPtr) {
+  if (!GetArgTLSPtr && !ClTaskCentricLocalStorage) {
     Type *ArgTLSTy = ArrayType::get(ShadowTy, 64);
     ArgTLS = Mod->getOrInsertGlobal("__dfsan_arg_tls", ArgTLSTy);
-    if (GlobalVariable *G = dyn_cast<GlobalVariable>(ArgTLS)) {
+    // TODO: For KDFSAN, call runtime lib to get ptr to TLS (like KMSAN)
+    GlobalVariable *G = dyn_cast<GlobalVariable>(ArgTLS);
+    if (!ClEnableKdfsan && G) {
       Changed |= G->getThreadLocalMode() != GlobalVariable::InitialExecTLSModel;
       G->setThreadLocalMode(GlobalVariable::InitialExecTLSModel);
     }
   }
-  if (!GetRetvalTLSPtr) {
+  if (!GetRetvalTLSPtr && !ClTaskCentricLocalStorage) {
     RetvalTLS = Mod->getOrInsertGlobal("__dfsan_retval_tls", ShadowTy);
-    if (GlobalVariable *G = dyn_cast<GlobalVariable>(RetvalTLS)) {
+    // TODO: For KDFSAN, call runtime lib to get ptr to TLS (like KMSAN)
+    GlobalVariable *G = dyn_cast<GlobalVariable>(RetvalTLS);
+    if (!ClEnableKdfsan && G) {
       Changed |= G->getThreadLocalMode() != GlobalVariable::InitialExecTLSModel;
       G->setThreadLocalMode(GlobalVariable::InitialExecTLSModel);
     }
   }
 
-  ExternalShadowMask =
+  ExternalShadowMask = ClEnableKdfsan ? nullptr :
       Mod->getOrInsertGlobal(kDFSanExternShadowPtrMask, IntptrTy);
 
   initializeCallbackFunctions(M);
@@ -849,11 +1071,22 @@ bool DataFlowSanitizer::runOnModule(Module &M) {
         &i != DFSanSetLabelFn.getCallee()->stripPointerCasts() &&
         &i != DFSanNonzeroLabelFn.getCallee()->stripPointerCasts() &&
         &i != DFSanVarargWrapperFn.getCallee()->stripPointerCasts() &&
+        &i != DFSanReadLabelFn.getCallee()->stripPointerCasts() &&
         &i != DFSanLoadCallbackFn.getCallee()->stripPointerCasts() &&
         &i != DFSanStoreCallbackFn.getCallee()->stripPointerCasts() &&
         &i != DFSanMemTransferCallbackFn.getCallee()->stripPointerCasts() &&
-        &i != DFSanCmpCallbackFn.getCallee()->stripPointerCasts())
-      FnsToInstrument.push_back(&i);
+        &i != DFSanCmpCallbackFn.getCallee()->stripPointerCasts() &&
+        &i != DFSanConditionalCallbackFn.getCallee()->stripPointerCasts() &&
+        &i != DFSanForwardEdgeCallbackFn.getCallee()->stripPointerCasts() &&
+        &i != DFSanBackEdgeCallbackFn.getCallee()->stripPointerCasts() &&
+        &i != DFSanAndCallbackFn.getCallee()->stripPointerCasts()) {
+      if (ClTaskCentricLocalStorage) {
+        if (&i != DFSanGetContextStateFn.getCallee()->stripPointerCasts())
+          FnsToInstrument.push_back(&i);
+      } else {
+        FnsToInstrument.push_back(&i);
+      }
+    }
   }
 
   // Give function aliases prefixes when necessary, and build wrappers where the
@@ -891,11 +1124,28 @@ bool DataFlowSanitizer::runOnModule(Module &M) {
        i != e; ++i) {
     Function &F = **i;
     FunctionType *FT = F.getFunctionType();
+    bool finishCloning = false;
+    std::string old_name(F.getName());
+
 
     bool IsZeroArgsVoidRet = (FT->getNumParams() == 0 && !FT->isVarArg() &&
                               FT->getReturnType()->isVoidTy());
 
     if (isInstrumented(&F)) {
+      Function *NoInstrumentFn;
+      // First make a clone of the uninstrumented function if it's not a declaration.
+      if (ClKeepUninstDefs && !F.isDeclaration()) {
+          // Only if it's not local to the translation unit.
+          if (!(F.getLinkage() == GlobalValue::InternalLinkage || F.getLinkage() == GlobalValue::PrivateLinkage)){
+               ValueToValueMapTy VMap;
+               NoInstrumentFn = CloneFunction(&F, VMap);
+               // Same linkage and visibility as previous func (think this is unnecessary but wtv).
+               NoInstrumentFn->setLinkage(F.getLinkage());
+               NoInstrumentFn->setVisibility(F.getVisibility());
+               finishCloning = true;
+           }
+      }
+
       // Instrumented functions get a 'dfs$' prefix.  This allows us to more
       // easily identify cases of mismatching ABIs.
       if (getInstrumentedABI() == IA_Args && !IsZeroArgsVoidRet) {
@@ -933,6 +1183,11 @@ bool DataFlowSanitizer::runOnModule(Module &M) {
       } else {
         addGlobalNamePrefix(&F);
       }
+
+      if (ClKeepUninstDefs && finishCloning){
+          NoInstrumentFn->setName(old_name);
+      }
+
     } else if (!IsZeroArgsVoidRet || getWrapperKind(&F) == WK_Custom) {
       // Build a wrapper function for F.  The wrapper simply calls F, and is
       // added to FnsToInstrument so that any instrumentation according to its
@@ -1051,6 +1306,7 @@ bool DataFlowSanitizer::runOnModule(Module &M) {
         ThenIRB.CreateCall(DFSF.DFS.DFSanNonzeroLabelFn, {});
       }
     }
+
   }
 
   return Changed || !FnsToInstrument.empty() ||
@@ -1060,20 +1316,66 @@ bool DataFlowSanitizer::runOnModule(Module &M) {
 Value *DFSanFunction::getArgTLSPtr() {
   if (ArgTLSPtr)
     return ArgTLSPtr;
+
   if (DFS.ArgTLS)
     return ArgTLSPtr = DFS.ArgTLS;
 
-  IRBuilder<> IRB(&F->getEntryBlock().front());
+
+  if (ClTaskCentricLocalStorage){
+     /* Get Reference to the first instrumentable instruction in the block */
+     if (!FnPrologueEnd){
+          FnPrologueEnd = IRBuilder<>(F->getEntryBlock().getFirstNonPHI())
+                        .CreateIntrinsic(Intrinsic::donothing, {}, {});
+     }
+     IRBuilder<> IRB(FnPrologueEnd);
+
+     /* If we previously created a task context use it to fetch the argument shadow */
+     if (!DFSanTLSContext){
+        /* Else first call into the runtime to retrieve the context */
+        DFSanTLSContext = IRB.CreateCall(DFS.DFSanGetContextStateFn, {});
+     }
+    
+     /* Now return shadow for the params. */
+     Constant *Zero = IRB.getInt32(0);
+     return ArgTLSPtr = IRB.CreateGEP(DFS.DFSanContextStateTy, DFSanTLSContext,
+                                {Zero, IRB.getInt32(1)}, "");
+     //return ArgTLSPtr = IRB.CreateConstGEP2_64(DFS.DFSanContextStateTy, DFSanTLSContext, 0, 1);
+  }
+
+  IRBuilder<> IRB(&F->getEntryBlock().front()); 
   return ArgTLSPtr = IRB.CreateCall(DFS.GetArgTLSTy, DFS.GetArgTLS, {});
 }
 
 Value *DFSanFunction::getRetvalTLS() {
   if (RetvalTLSPtr)
     return RetvalTLSPtr;
+
   if (DFS.RetvalTLS)
     return RetvalTLSPtr = DFS.RetvalTLS;
 
+  if (ClTaskCentricLocalStorage){
+     /* Get Reference to the first instrumentable instruction in the func */
+     if (!FnPrologueEnd){
+           FnPrologueEnd = IRBuilder<>(F->getEntryBlock().getFirstNonPHI())
+                         .CreateIntrinsic(Intrinsic::donothing, {}, {});
+     }
+
+     IRBuilder<> IRB(FnPrologueEnd);
+
+     if (!DFSanTLSContext){
+        /* Else first call into the runtime to retrieve the context */
+        DFSanTLSContext = IRB.CreateCall(DFS.DFSanGetContextStateFn, {});
+     }
+       
+     /* Now return shadow for return value */
+     Constant *Zero = IRB.getInt32(0);
+     return RetvalTLSPtr = IRB.CreateGEP(DFS.DFSanContextStateTy, DFSanTLSContext,
+                                {Zero, IRB.getInt32(0)}, "");
+     //return RetvalTLSPtr = IRB.CreateConstGEP2_64(DFS.DFSanContextStateTy, DFSanTLSContext, 0, 0);
+  }
+
   IRBuilder<> IRB(&F->getEntryBlock().front());
+
   return RetvalTLSPtr =
              IRB.CreateCall(DFS.GetRetvalTLSTy, DFS.GetRetvalTLS, {});
 }
@@ -1085,8 +1387,12 @@ Value *DFSanFunction::getArgTLS(unsigned Idx, Instruction *Pos) {
 }
 
 Value *DFSanFunction::getShadow(Value *V) {
-  if (!isa<Argument>(V) && !isa<Instruction>(V))
+  if ((!isa<Argument>(V) && !isa<Instruction>(V)) || ClearTaint)
     return DFS.ZeroShadow;
+  if (Instruction *I = dyn_cast<Instruction>(V)) {
+    if (I->getMetadata("nosanitize"))
+      return DFS.ZeroShadow;
+  }
   Value *&Shadow = ValShadowMap[V];
   if (!Shadow) {
     if (Argument *A = dyn_cast<Argument>(V)) {
@@ -1122,6 +1428,7 @@ Value *DFSanFunction::getShadow(Value *V) {
 }
 
 void DFSanFunction::setShadow(Instruction *I, Value *Shadow) {
+  if ((I && I->getMetadata("nosanitize")) || ClearTaint) Shadow = DFS.ZeroShadow;
   assert(!ValShadowMap.count(I));
   assert(Shadow->getType() == DFS.ShadowTy);
   ValShadowMap[I] = Shadow;
@@ -1180,7 +1487,10 @@ Value *DFSanFunction::combineShadows(Value *V1, Value *V2, Instruction *Pos) {
 
   IRBuilder<> IRB(Pos);
   if (AvoidNewBlocks) {
-    CallInst *Call = IRB.CreateCall(DFS.DFSanCheckedUnionFn, {V1, V2});
+    // TODO: Insert DFSanCheckedUnionFn (for now, doing so gives us the error
+    //   'inlinable function call in a function with debug info must have a !dbg
+    //   location')
+    CallInst *Call = IRB.CreateCall(DFS.DFSanUnionFn, {V1, V2});
     Call->addAttribute(AttributeList::ReturnIndex, Attribute::ZExt);
     Call->addParamAttr(0, Attribute::ZExt);
     Call->addParamAttr(1, Attribute::ZExt);
@@ -1270,6 +1580,15 @@ Value *DFSanFunction::loadShadow(Value *Addr, uint64_t Size, uint64_t Align,
   }
   if (AllConstants)
     return DFS.ZeroShadow;
+
+  if (ClEnableKdfsan) {
+    IRBuilder<> IRB(Pos);
+    CallInst *FallbackCall = IRB.CreateCall(DFS.DFSanReadLabelFn,
+        {IRB.CreateBitCast(Addr, Type::getInt8PtrTy(*DFS.Ctx)),
+        ConstantInt::get(DFS.IntptrTy, Size)});
+    FallbackCall->addAttribute(AttributeList::ReturnIndex, Attribute::ZExt);
+    return FallbackCall;
+  }
 
   Value *ShadowAddr = DFS.getShadowAddress(Addr, Pos);
   switch (Size) {
@@ -1372,18 +1691,26 @@ void DFSanVisitor::visitLoadInst(LoadInst &LI) {
   Align Alignment = ClPreserveAlignment ? LI.getAlign() : Align(1);
   Value *Shadow =
       DFSF.loadShadow(LI.getPointerOperand(), Size, Alignment.value(), &LI);
-  if (ClCombinePointerLabelsOnLoad) {
-    Value *PtrShadow = DFSF.getShadow(LI.getPointerOperand());
-    Shadow = DFSF.combineShadows(Shadow, PtrShadow, &LI);
+
+  Value *PtrShadow;
+  if(ClCombinePointerLabelsOnLoad || ClLoadEventCallbacks)
+    PtrShadow = DFSF.getShadow(LI.getPointerOperand());
+
+  if (ClLoadEventCallbacks && !DFSF.ClearTaint) {
+    IRBuilder<> IRB(&LI);
+    Shadow = IRB.CreateCall(DFSF.DFS.DFSanLoadCallbackFn,
+        {IRB.CreateBitCast(LI.getPointerOperand(),
+        Type::getInt8PtrTy(*DFSF.DFS.Ctx)),
+        ConstantInt::get(DFSF.DFS.IntptrTy, Size), Shadow, PtrShadow});
   }
+
+  if (ClCombinePointerLabelsOnLoad)
+    Shadow = DFSF.combineShadows(Shadow, PtrShadow, &LI);
+
   if (Shadow != DFSF.DFS.ZeroShadow)
     DFSF.NonZeroChecks.push_back(Shadow);
 
   DFSF.setShadow(&LI, Shadow);
-  if (ClEventCallbacks) {
-    IRBuilder<> IRB(&LI);
-    IRB.CreateCall(DFSF.DFS.DFSanLoadCallbackFn, Shadow);
-  }
 }
 
 void DFSanFunction::storeShadow(Value *Addr, uint64_t Size, Align Alignment,
@@ -1395,6 +1722,13 @@ void DFSanFunction::storeShadow(Value *Addr, uint64_t Size, Align Alignment,
       IRB.CreateStore(Shadow, i->second);
       return;
     }
+  }
+
+  if (ClEnableKdfsan) {
+    IRBuilder<> IRB(Pos);
+    IRB.CreateCall(DFS.DFSanSetLabelFn, {Shadow, IRB.CreateBitCast(Addr,
+        Type::getInt8PtrTy(*DFS.Ctx)), ConstantInt::get(DFS.IntptrTy, Size)});
+    return;
   }
 
   const Align ShadowAlign(Alignment.value() * DFS.ShadowWidthBytes);
@@ -1440,23 +1774,39 @@ void DFSanFunction::storeShadow(Value *Addr, uint64_t Size, Align Alignment,
 }
 
 void DFSanVisitor::visitStoreInst(StoreInst &SI) {
+  Value *StoredVal = SI.getValueOperand();
+
   auto &DL = SI.getModule()->getDataLayout();
-  uint64_t Size = DL.getTypeStoreSize(SI.getValueOperand()->getType());
+  uint64_t Size = DL.getTypeStoreSize(StoredVal->getType());
   if (Size == 0)
     return;
 
   const Align Alignment = ClPreserveAlignment ? SI.getAlign() : Align(1);
 
-  Value* Shadow = DFSF.getShadow(SI.getValueOperand());
-  if (ClCombinePointerLabelsOnStore) {
-    Value *PtrShadow = DFSF.getShadow(SI.getPointerOperand());
-    Shadow = DFSF.combineShadows(Shadow, PtrShadow, &SI);
-  }
-  DFSF.storeShadow(SI.getPointerOperand(), Size, Alignment, Shadow, &SI);
-  if (ClEventCallbacks) {
+  Value* Shadow = DFSF.getShadow(StoredVal);
+
+  Value *PtrShadow;
+  if(ClCombinePointerLabelsOnStore  || ClStoreEventCallbacks)
+    PtrShadow = DFSF.getShadow(SI.getPointerOperand());
+
+  if (ClStoreEventCallbacks && !DFSF.ClearTaint) {
     IRBuilder<> IRB(&SI);
-    IRB.CreateCall(DFSF.DFS.DFSanStoreCallbackFn, Shadow);
+
+    Value *ValArg;
+    if (Size > 8) ValArg = IRB.getInt64(0); // If size > 8 bytes, pass 0
+    else if (StoredVal->getType()->isPointerTy()) ValArg = IRB.CreatePtrToInt(StoredVal, IRB.getInt64Ty()); // Convert pointer to Int64
+    else ValArg = IRB.CreateZExtOrTrunc(StoredVal, IRB.getInt64Ty()); // ZExt/Trunc other types
+
+    IRB.CreateCall(DFSF.DFS.DFSanStoreCallbackFn,
+    {ValArg, IRB.CreateBitCast(SI.getPointerOperand(),
+    Type::getInt8PtrTy(*DFSF.DFS.Ctx)),
+    ConstantInt::get(DFSF.DFS.IntptrTy, Size), Shadow, PtrShadow});
   }
+
+  if (ClCombinePointerLabelsOnStore)
+    Shadow = DFSF.combineShadows(Shadow, PtrShadow, &SI);
+
+  DFSF.storeShadow(SI.getPointerOperand(), Size, Alignment, Shadow, &SI);
 }
 
 void DFSanVisitor::visitUnaryOperator(UnaryOperator &UO) {
@@ -1464,6 +1814,12 @@ void DFSanVisitor::visitUnaryOperator(UnaryOperator &UO) {
 }
 
 void DFSanVisitor::visitBinaryOperator(BinaryOperator &BO) {
+  if (BO.getOpcode() == Instruction::And && ClConditionalCallbacks && !DFSF.ClearTaint) {
+    IRBuilder<> IRB(&BO);
+    CallInst *Call = IRB.CreateCall(DFSF.DFS.DFSanAndCallbackFn, {DFSF.getShadow(BO.getOperand(0)), DFSF.getShadow(BO.getOperand(1))});
+    DFSF.setShadow(&BO, Call);
+    return;
+  }
   visitOperandShadowInst(BO);
 }
 
@@ -1471,7 +1827,7 @@ void DFSanVisitor::visitCastInst(CastInst &CI) { visitOperandShadowInst(CI); }
 
 void DFSanVisitor::visitCmpInst(CmpInst &CI) {
   Value *CombinedShadow = visitOperandShadowInst(CI);
-  if (ClEventCallbacks) {
+  if (ClCmpEventCallbacks && !DFSF.ClearTaint) {
     IRBuilder<> IRB(&CI);
     IRB.CreateCall(DFSF.DFS.DFSanCmpCallbackFn, CombinedShadow);
   }
@@ -1527,6 +1883,8 @@ void DFSanVisitor::visitSelectInst(SelectInst &I) {
   Value *TrueShadow = DFSF.getShadow(I.getTrueValue());
   Value *FalseShadow = DFSF.getShadow(I.getFalseValue());
 
+  DFSF.addConditionalCallbacksIfEnabled(I, I.getCondition());
+
   if (isa<VectorType>(I.getCondition()->getType())) {
     DFSF.setShadow(
         &I,
@@ -1554,29 +1912,72 @@ void DFSanVisitor::visitMemSetInst(MemSetInst &I) {
 }
 
 void DFSanVisitor::visitMemTransferInst(MemTransferInst &I) {
-  IRBuilder<> IRB(&I);
-  Value *RawDestShadow = DFSF.DFS.getShadowAddress(I.getDest(), &I);
-  Value *SrcShadow = DFSF.DFS.getShadowAddress(I.getSource(), &I);
-  Value *LenShadow =
-      IRB.CreateMul(I.getLength(), ConstantInt::get(I.getLength()->getType(),
-                                                    DFSF.DFS.ShadowWidthBytes));
   Type *Int8Ptr = Type::getInt8PtrTy(*DFSF.DFS.Ctx);
-  Value *DestShadow = IRB.CreateBitCast(RawDestShadow, Int8Ptr);
-  SrcShadow = IRB.CreateBitCast(SrcShadow, Int8Ptr);
-  auto *MTI = cast<MemTransferInst>(
-      IRB.CreateCall(I.getFunctionType(), I.getCalledOperand(),
-                     {DestShadow, SrcShadow, LenShadow, I.getVolatileCst()}));
-  if (ClPreserveAlignment) {
-    MTI->setDestAlignment(I.getDestAlign() * DFSF.DFS.ShadowWidthBytes);
-    MTI->setSourceAlignment(I.getSourceAlign() * DFSF.DFS.ShadowWidthBytes);
-  } else {
-    MTI->setDestAlignment(Align(DFSF.DFS.ShadowWidthBytes));
-    MTI->setSourceAlignment(Align(DFSF.DFS.ShadowWidthBytes));
+  IRBuilder<> IRB(&I);
+
+  if (DFSF.ClearTaint) {
+    IRB.CreateCall(DFSF.DFS.DFSanSetLabelFn,
+        {DFSF.DFS.ZeroShadow,
+        IRB.CreateBitCast(I.getDest(), Type::getInt8PtrTy(*DFSF.DFS.Ctx)),
+        IRB.CreateZExtOrTrunc(I.getLength(), DFSF.DFS.IntptrTy)});
+    return;
   }
-  if (ClEventCallbacks) {
-    IRB.CreateCall(DFSF.DFS.DFSanMemTransferCallbackFn,
-                   {RawDestShadow, I.getLength()});
+
+  if (ClMemTransferEventCallbacks || ClEnableKdfsan) {
+    Value *Dest = IRB.CreateBitCast(I.getDest(), Int8Ptr);
+    Value *Src = IRB.CreateBitCast(I.getSource(), Int8Ptr);
+    Value *Size = IRB.CreateZExtOrTrunc(I.getLength(), DFSF.DFS.IntptrTy);
+    Value *DestShadow = DFSF.getShadow(I.getDest());
+    Value *SrcShadow = DFSF.getShadow(I.getSource());
+    Value *SizeShadow = DFSF.getShadow(I.getLength());
+    IRB.CreateCall(DFSF.DFS.DFSanMemTransferCallbackFn, {Dest, Src, Size,
+        DestShadow, SrcShadow, SizeShadow});
   }
+
+  // KDFSAN's memtransfer callback (called above) handles the shadow memory
+  //   memtransfer
+  if (!ClEnableKdfsan) {
+    Value *RawDestShadow = DFSF.DFS.getShadowAddress(I.getDest(), &I);
+    Value *SrcShadow = DFSF.DFS.getShadowAddress(I.getSource(), &I);
+    Value *LenShadow = IRB.CreateMul(I.getLength(),
+        ConstantInt::get(I.getLength()->getType(), DFSF.DFS.ShadowWidthBytes));
+    Value *DestShadow = IRB.CreateBitCast(RawDestShadow, Int8Ptr);
+    SrcShadow = IRB.CreateBitCast(SrcShadow, Int8Ptr);
+    auto *MTI = cast<MemTransferInst>(
+        IRB.CreateCall(I.getFunctionType(), I.getCalledOperand(),
+                      {DestShadow, SrcShadow, LenShadow, I.getVolatileCst()}));
+    if (ClPreserveAlignment) {
+      MTI->setDestAlignment(I.getDestAlign() * DFSF.DFS.ShadowWidthBytes);
+      MTI->setSourceAlignment(I.getSourceAlign() * DFSF.DFS.ShadowWidthBytes);
+    } else {
+      MTI->setDestAlignment(Align(DFSF.DFS.ShadowWidthBytes));
+      MTI->setSourceAlignment(Align(DFSF.DFS.ShadowWidthBytes));
+    }
+  }
+}
+
+static DFSanFunction::Edge getEdgeKind(BranchInst &BR,
+                                       const PostDominatorTree &PDT) {
+  BasicBlock *BranchBlock = BR.getParent();
+  // Check if any branch targets is post-dominated by this BR. If yes, then
+  // this is a guaranteed back-edge that leads to this branch afterwards.
+  // TODO: Overly conservative?
+  if (llvm::any_of(BR.successors(), [&](BasicBlock *BB) {
+        return PDT.dominates(BranchBlock, BB);
+      }))
+    return DFSanFunction::Edge::Backward;
+  return DFSanFunction::Edge::Forward;
+}
+
+void DFSanVisitor::visitBranchInst(BranchInst &BR) {
+  if (!BR.isConditional())
+    return;
+
+  DFSF.addEdgeCallback(BR, BR.getCondition(), getEdgeKind(BR, PDT));
+}
+
+void DFSanVisitor::visitSwitchInst(SwitchInst &SW) {
+  DFSF.addConditionalCallbacksIfEnabled(SW, SW.getCondition());
 }
 
 void DFSanVisitor::visitReturnInst(ReturnInst &RI) {
@@ -1604,6 +2005,10 @@ void DFSanVisitor::visitReturnInst(ReturnInst &RI) {
 
 void DFSanVisitor::visitCallBase(CallBase &CB) {
   Function *F = CB.getCalledFunction();
+  if (CB.isInlineAsm() && ClEnableKdfsan) {
+    DFSF.setShadow(&CB, DFSF.DFS.ZeroShadow);
+    return;
+  }
   if ((F && F->isIntrinsic()) || CB.isInlineAsm()) {
     visitOperandShadowInst(CB);
     return;
